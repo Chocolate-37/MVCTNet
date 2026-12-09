@@ -18,10 +18,8 @@ from mvctnet_utils import MVCTNetSetAbstraction, MVCTNetFeaturePropagation
 from time import time
 import numpy as np
 import math
-from scipy import stats  # 
 
-#  GUCLuncertainty weight
-from .gucl_modules import GUCL_Loss as GUCL_Loss_Module
+from .aligned_gucl import gather_points, point_neighbors
 
 class BiologicalConstants:
     """
@@ -571,7 +569,9 @@ class MultiModalFusionModule(nn.Module):
                  fusion_method='concat',
                  enable_BAHG=True,  #  
                  boundary_threshold=0.3,      #  boundary detection threshold
-                 debug_mode=True):
+                 debug_mode=True,
+                 spatial_bahg=False,
+                 use_projection=False):
         """
         Args:
             image_feature_dim: image feature dimension (256)
@@ -594,6 +594,8 @@ class MultiModalFusionModule(nn.Module):
         self.enable_BAHG = enable_BAHG  #  
         self.boundary_threshold = boundary_threshold        #  boundary detection threshold
         self.debug_mode = debug_mode
+        self.spatial_bahg = spatial_bahg
+        self.use_projection = use_projection
         
         if self.enable_global_fusion:
             if fusion_method == 'concat':
@@ -731,7 +733,7 @@ class MultiModalFusionModule(nn.Module):
             if enable_BAHG:
                 print(f"   boundary threshold: {boundary_threshold}")
     
-    def build_heterogeneous_graph(self, point_global_feat, image_global_feat, image_local_feat):
+    def build_heterogeneous_graph(self, point_global_feat, image_global_feat, image_local_feat, point_xyz=None):
         """
         BAHG
         Args:
@@ -774,16 +776,23 @@ class MultiModalFusionModule(nn.Module):
         #  Step 2: build heterogeneous edge connections
         
         # 2.1 point cloud self-edges
-        point_edges = self._build_point_edges(B, N, device)
+        if self.spatial_bahg:
+            if point_xyz is None:
+                raise ValueError('spatial_bahg requires encoder point coordinates')
+            neighbors, _, valid = point_neighbors(point_xyz, 8)
+            points = torch.arange(B * N, device=device).view(B, N, 1)
+            offsets = torch.arange(B, device=device).view(B, 1, 1) * N
+            point_edges = torch.stack(((neighbors + offsets)[valid], points.expand_as(neighbors)[valid]))
+        else:
+            point_edges = self._build_point_edges(B, N, device)
         hetero_graph.add_edge_type('point_3d_to_point_3d', point_edges)
         
         # 2.2 2D patch -> 3D point edges (spatial projection)
-        patch_to_point_edges = self._build_patch_to_point_edges(B, N, H, W, device)
-        hetero_graph.add_edge_type('patch_2d_to_point_3d', patch_to_point_edges)
-        
-        # 2.3 3D point -> 2D patch edges (back projection)
-        point_to_patch_edges = self._build_point_to_patch_edges(B, N, H, W, device)
-        hetero_graph.add_edge_type('point_3d_to_patch_2d', point_to_patch_edges)
+        if not self.use_projection:
+            patch_to_point_edges = self._build_patch_to_point_edges(B, N, H, W, device)
+            hetero_graph.add_edge_type('patch_2d_to_point_3d', patch_to_point_edges)
+            point_to_patch_edges = self._build_point_to_patch_edges(B, N, H, W, device)
+            hetero_graph.add_edge_type('point_3d_to_patch_2d', point_to_patch_edges)
         
         # 2.4 view global -> 3D point edges (view_global_to_point_3d)
         view_to_point_edges = self._build_view_to_point_edges(B, N, device)
@@ -919,7 +928,7 @@ class MultiModalFusionModule(nn.Module):
         
         return torch.tensor(edges, device=device).T if edges else torch.empty(2, 0, device=device)
 
-    def fuse_global_features(self, point_global_feat, image_global_feat, image_local_feat=None):
+    def fuse_global_features(self, point_global_feat, image_global_feat, image_local_feat=None, point_xyz=None):
         """
         BAHG global feature fusion
         Args:
@@ -938,7 +947,7 @@ class MultiModalFusionModule(nn.Module):
         
         if self.enable_BAHG and image_local_feat is not None:
             hetero_graph = self.build_heterogeneous_graph(
-                point_global_feat, image_global_feat, image_local_feat
+                point_global_feat, image_global_feat, image_local_feat, point_xyz
             )
             
             if hetero_graph is not None:
@@ -998,7 +1007,7 @@ class MultiModalFusionModule(nn.Module):
             
         return fused_global, boundary_info
     
-    def fuse_local_features(self, point_local_feat, image_local_feat, boundary_info=None):
+    def fuse_local_features(self, point_local_feat, image_local_feat, boundary_info=None, full_boundary=None):
         """
         BAHG
         Args:
@@ -1013,11 +1022,11 @@ class MultiModalFusionModule(nn.Module):
             
         B, C, N = point_local_feat.shape
         
-        if self.enable_BAHG and boundary_info is not None:
-            boundary_weights = None
+        if self.enable_BAHG and (boundary_info is not None or full_boundary is not None):
+            boundary_weights = full_boundary
             
             # boundary weights
-            if boundary_info:
+            if boundary_weights is None and boundary_info:
                 all_boundary_weights = []
                 for layer_key, layer_info in boundary_info.items():
                     if 'node_boundaries' in layer_info and 'point_3d' in layer_info['node_boundaries']:
@@ -1111,6 +1120,44 @@ class MultiModalFusionModule(nn.Module):
         return fused_local
 
 
+class LocalGeometryResidual(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embedding = nn.Linear(128, 32)
+        self.edges = nn.Sequential(nn.Linear(36, 32), nn.ReLU(), nn.Linear(32, 32))
+        self.output = nn.Linear(64, 128)
+        nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    def forward(self, features, xyz, normals, neighbors):
+        indices, _, valid = (value[..., :32] for value in neighbors)
+        features = features.transpose(1, 2)
+        embedded = self.embedding(features)
+        normals = F.normalize(normals, dim=-1)
+        difference = gather_points(embedded, indices) - embedded.unsqueeze(2)
+        offset = gather_points(xyz, indices) - xyz.unsqueeze(2)
+        agreement = (gather_points(normals, indices) * normals.unsqueeze(2)).sum(-1, keepdim=True).abs()
+        edge_features = self.edges(torch.cat((difference, offset, 1 - agreement), dim=-1))
+        masked = edge_features.masked_fill(~valid.unsqueeze(-1), float('-inf'))
+        near = masked[..., :8, :].amax(dim=2)
+        wide = masked.amax(dim=2)
+        near = torch.where(torch.isfinite(near), near, torch.zeros_like(near))
+        wide = torch.where(torch.isfinite(wide), wide, torch.zeros_like(wide))
+        return (features + self.output(torch.cat((near, wide), dim=-1))).transpose(1, 2)
+
+
+def interpolate_boundaries(boundary_info, source_xyz, target_xyz):
+    all_scores = [layer['node_boundaries']['point_3d'].reshape(source_xyz.shape[:2])
+                  for layer in boundary_info.values()]
+    if not all_scores:
+        raise RuntimeError('spatial_bahg produced no point boundary scores')
+    scores = torch.stack(all_scores).mean(dim=0)
+    distance = torch.cdist(target_xyz, source_xyz, compute_mode='donot_use_mm_for_euclid_dist')
+    nearest = distance.topk(min(3, source_xyz.size(1)), dim=-1, largest=False)
+    weight = nearest.values.clamp_min(1.e-6).reciprocal()
+    return (weight * gather_points(scores, nearest.indices)).sum(-1) / weight.sum(-1)
+
+
 class MVCTNetModel(nn.Module):
     """Multi-Modal MVCTNet"""
     
@@ -1127,7 +1174,9 @@ class MVCTNetModel(nn.Module):
                  enable_ALFE=True,
                  ALFE_competition_strength=0.3,
                  debug_mode=True,
-                 verbose_level=1):
+                 verbose_level=1,
+                 b_components=(),
+                 gucl_neighbors=16):
         """
         MVCTNet
         Args:
@@ -1165,6 +1214,8 @@ class MVCTNetModel(nn.Module):
         self.ALFE_competition_strength = ALFE_competition_strength
         self.debug_mode = debug_mode
         self.verbose_level = verbose_level
+        self.b_components = b_components
+        self.gucl_neighbors = gucl_neighbors
         
         if self.debug_mode and self.verbose_level >= 1:
             print(f" BAHG + ALFE :")
@@ -1310,7 +1361,9 @@ class MVCTNetModel(nn.Module):
                 fusion_method=fusion_method,
                 enable_BAHG=enable_BAHG,  #  BAHG arguments
                 boundary_threshold=boundary_threshold,        #  boundary detection threshold
-                debug_mode=debug_mode
+                debug_mode=debug_mode,
+                spatial_bahg='spatial_bahg' in b_components,
+                use_projection='projection' in b_components,
             )
             if self.debug_mode:
                 fusion_type = " " if enable_BAHG else " "
@@ -1321,7 +1374,20 @@ class MVCTNetModel(nn.Module):
                 print(f" pure 3D mode")
 
         
-    def forward(self, xyz, cls_label, image_features=None):
+        if 'multiscale' in b_components:
+            self.local_geometry = LocalGeometryResidual()
+        if 'image_adapter' in b_components:
+            self.image_adapter = nn.Conv2d(image_feature_dim, image_feature_dim, 1)
+            self.global_image_adapter = nn.Linear(image_feature_dim, image_feature_dim)
+            for adapter in (self.image_adapter, self.global_image_adapter):
+                nn.init.zeros_(adapter.weight)
+                nn.init.zeros_(adapter.bias)
+        if 'projection' in b_components:
+            self.projected_features = nn.Conv1d(image_feature_dim, 128, 1)
+            nn.init.zeros_(self.projected_features.weight)
+            nn.init.zeros_(self.projected_features.bias)
+
+    def forward(self, xyz, cls_label, image_features=None, return_gucl=False):
         """
         Multi-Modal MVCTNet
         Args:
@@ -1338,9 +1404,8 @@ class MVCTNetModel(nn.Module):
         """
         
         B, N, C = xyz.shape  # B=batch_size, N=2048, C=6
-        if self.normal_channel:
-            norm = xyz[:, :, 3:]  # [B, N, 3]  
-            xyz = xyz[:, :, :3]   # [B, N, 3] xyz
+        norm = xyz[..., 3:6] if self.normal_channel else F.normalize(xyz[..., :3], dim=-1)
+        xyz = xyz[..., :3]
         
         is_multimodal_input = (self.enable_multimodal and 
                               image_features is not None and 
@@ -1351,8 +1416,15 @@ class MVCTNetModel(nn.Module):
         if is_multimodal_input:
             device = xyz.device  # 
             
-            image_features['local'] = image_features['local'].to(device)
-            image_features['global'] = image_features['global'].to(device)
+            image_features = {key: value.to(device) if torch.is_tensor(value) else value
+                              for key, value in image_features.items()}
+            if 'image_adapter' in self.b_components:
+                local = image_features['local']
+                global_features = image_features['global']
+                image_features['local'] = local + self.image_adapter(local)
+                image_features['global'] = global_features + self.global_image_adapter(global_features)
+        elif any(name in self.b_components for name in ('image_adapter', 'projection', 'spatial_bahg')):
+            raise ValueError('Selected B components require multimodal features')
             
             if self.debug_mode:
                 print(f" :  {device}")
@@ -1435,7 +1507,7 @@ class MVCTNetModel(nn.Module):
 
             #  : [B, 512, 64] + [B, 256] +  → [B, 512, 64]
             l3_points, boundary_info = self.multimodal_fusion.fuse_global_features(
-                l3_points, image_features['global'], image_features['local']
+                l3_points, image_features['global'], image_features['local'], l3_xyz
             )
 
             if self.debug_mode and self.verbose_level >= 2:  # 
@@ -1464,6 +1536,9 @@ class MVCTNetModel(nn.Module):
         # : [B, 128, 2048] 
 
         feat = F.relu(self.bn1(self.conv1(l0_points)))
+        full_boundary = None
+        if 'spatial_bahg' in self.b_components:
+            full_boundary = interpolate_boundaries(boundary_info, l3_xyz, xyz)
         # [B, 128+1, 2048] → [B, 128, 2048] 
 
         if use_multimodal and self.enable_local_fusion:
@@ -1474,7 +1549,7 @@ class MVCTNetModel(nn.Module):
 
             #  : [B, 128, 2048] + [B, 256, 16, 16] +  → [B, 128, 2048]
             feat = self.multimodal_fusion.fuse_local_features(
-                feat, image_features['local'], boundary_info
+                feat, image_features['local'], boundary_info, full_boundary
             )
 
             if self.debug_mode and self.verbose_level >= 2:  # 
@@ -1482,6 +1557,22 @@ class MVCTNetModel(nn.Module):
                 if boundary_info:
                     num_layers = len([k for k in boundary_info.keys() if k.startswith('layer_')])
                     print(f"   : {num_layers}")
+
+        if 'projection' in self.b_components:
+            maps = image_features['view_local'].flatten(0, 1)
+            if 'image_adapter' in self.b_components:
+                maps = maps + self.image_adapter(maps)
+            grid = image_features['view_grid'].reshape(-1, 1, N, 2)
+            visible = image_features['view_visible'].unsqueeze(2)
+            sampled = F.grid_sample(maps, grid, align_corners=False).reshape(B, -1, maps.size(1), N)
+            counts = visible.sum(dim=1)
+            pooled = (sampled * visible).sum(dim=1) / counts.clamp_min(1)
+            feat = feat + self.projected_features(pooled) * (counts > 0)
+
+        neighbors = None
+        if 'multiscale' in self.b_components:
+            neighbors = point_neighbors(xyz, max(32, self.gucl_neighbors) if return_gucl else 32)
+            feat = self.local_geometry(feat, xyz, norm, neighbors)
 
         x = self.drop1(feat)  # Dropout
         x = self.conv2(x)     # [B, 128, 2048] → [B, 3, 2048]
@@ -1518,68 +1609,9 @@ class MVCTNetModel(nn.Module):
             if self.enable_ALFE:
                 print(f"    : 4")
 
+        if return_gucl:
+            return x, l3_points, {'features': feat, 'neighbors': neighbors, 'boundary': full_boundary}
         return x, l3_points
-
-
-class get_loss(nn.Module):
-    """
-    NLL GUCL uncertainty weight
-    enable_guclparams
-    """
-    
-    def __init__(self, 
-                 enable_gucl=False,
-                 gucl_geometric_weight=0.5,
-                 gucl_uncertainty_weight=0.5,
-                 gucl_adaptive_factor=0.15,
-                 debug_mode=True):
-        super(get_loss, self).__init__()
-        
-        self.enable_gucl = enable_gucl
-        
-        if enable_gucl:
-            #  GUCLuncertainty weight ()
-            self.gucl_loss = GUCL_Loss_Module(
-                num_classes=3,
-                geometric_weight=gucl_geometric_weight,
-                uncertainty_weight=gucl_uncertainty_weight,
-                adaptive_factor=gucl_adaptive_factor,
-                debug_mode=debug_mode
-            )
-            if debug_mode:
-                print(" GUCL - uncertainty weight")
-        else:
-            if debug_mode:
-                print(" standard NLL loss")
-        
-    def forward(self, pred, target, trans_feat, boundary_info=None, modal_features=None, organ_ratios=None, epoch=0):
-        """
-        Args:
-            pred: [B*N, 3] log (log_softmax)
-            target: [B*N]  (0=, 1=, 2=)
-            trans_feat: [B, 512, 64]  (BAHG)
-            boundary_info: dict  (BAHG, )
-            modal_features: dict  (+, )
-            organ_ratios: tensor  (ALFE, )
-            epoch: int epoch (GUCL)
-        Returns:
-            total_loss: 
-        """
-        
-        if self.enable_gucl:
-            #  GUCLuncertainty weight
-            # BAHGALFE
-            total_loss = self.gucl_loss(
-                pred, target, trans_feat, 
-                boundary_info, modal_features, organ_ratios, epoch
-            )
-            return total_loss
-        else:
-            #   (log_softmax)
-            # NLL Loss = -log(pred[target_class])
-            total_loss = F.nll_loss(pred, target)
-
-        return total_loss
 
 
 def get_model(num_classes=3, 
@@ -1593,13 +1625,10 @@ def get_model(num_classes=3,
                boundary_threshold=0.3,
                enable_ALFE=False,
                ALFE_competition_strength=0.3,
-               enable_gucl=False,
-               gucl_geometric_weight=0.5,
-               gucl_uncertainty_weight=0.5,
-               gucl_adaptive_factor=0.15,
-               gucl_debug_mode=True,
                debug_mode=True,
-               verbose_level=1):
+               verbose_level=1,
+               b_components=(),
+               gucl_neighbors=16):
     """
     GUCL: Geometric Uncertainty Collaborative Learning
     geometric weightuncertainty weight
@@ -1615,8 +1644,6 @@ def get_model(num_classes=3,
         boundary_threshold: boundary detection threshold
         enable_ALFE: enable ALFE feature evolution (ALFE)
         ALFE_competition_strength: ALFE
-        enable_gucl:  GUCL
-        gucl_*: GUCLparams
         debug_mode:
         verbose_level:  (0=, 1=, 2=, 3=)
     Returns:
@@ -1632,7 +1659,6 @@ def get_model(num_classes=3,
             print(f"   image feature dimension: {image_feature_dim}")
             print(f"   : {'' if enable_BAHG else ''}")
             print(f"   : {'' if enable_ALFE else ''}")
-        print(f"    GUCL: {'' if enable_gucl else ''}")
     
     model = MVCTNetModel(
         num_class=num_classes,
@@ -1647,7 +1673,9 @@ def get_model(num_classes=3,
         enable_ALFE=enable_ALFE,
         ALFE_competition_strength=ALFE_competition_strength,
         debug_mode=debug_mode,
-        verbose_level=verbose_level
+        verbose_level=verbose_level,
+        b_components=b_components,
+        gucl_neighbors=gucl_neighbors,
     )
     
     if debug_mode:
@@ -1663,43 +1691,5 @@ def get_model(num_classes=3,
                 print(f"    BAHG: ")
             if enable_ALFE:
                 print(f"    ALFE: ")
-            if enable_gucl:
-                print(f"    GUCL: uncertainty weight")
     
     return model
-
-
-def get_loss_function(enable_gucl=False,
-                      gucl_geometric_weight=0.5,
-                      gucl_uncertainty_weight=0.5,
-                      gucl_adaptive_factor=0.15,
-                      debug_mode=True):
-    """
-    GUCL weight
-    Args:
-        enable_gucl: GUCL
-        gucl_*: GUCLparams
-        debug_mode:
-    Returns:
-        criterion: 
-    """
-    
-    if debug_mode:
-        print(" ...")
-        if enable_gucl:
-            print(" GUCLuncertainty weight")
-        else:
-            print(" standard NLL loss")
-    
-    criterion = get_loss(
-        enable_gucl=enable_gucl,
-        gucl_geometric_weight=gucl_geometric_weight,
-        gucl_uncertainty_weight=gucl_uncertainty_weight,
-        gucl_adaptive_factor=gucl_adaptive_factor,
-        debug_mode=debug_mode
-    )
-    
-    if debug_mode:
-        print(" ")
-    
-    return criterion
