@@ -3,6 +3,7 @@ Batch Point Cloud Multi-View Image Generator (512x512)
 Processes all point cloud files in a folder, generating a separate multi-view image folder for each file.
 """
 
+import argparse
 import numpy as np
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
@@ -26,7 +27,7 @@ class BatchAxisFreeGenerator:
         """
         self.input_folder = Path(input_folder)
         self.base_output_dir = Path(base_output_dir)
-        self.base_output_dir.mkdir(exist_ok=True)
+        self.base_output_dir.mkdir(parents=True, exist_ok=True)
 
         if not self.input_folder.exists():
             raise ValueError(f"folder does not exist: {input_folder}")
@@ -290,36 +291,21 @@ class BatchAxisFreeGenerator:
         return results
 
 def main():
+    data = Path(__file__).resolve().parents[1] / "data"
+    parser = argparse.ArgumentParser(description="Generate four horizontal views per tree.")
+    parser.add_argument("--input_dir", type=Path, default=data / "RubberTree_complex_perfect_modify" / "03642806",
+                        help="Directory of point cloud TXT files")
+    parser.add_argument("--output_dir", type=Path, default=data / "multi_view_outputs",
+                        help="Directory for the generated image folders")
+    args = parser.parse_args()
+    if not args.input_dir.is_dir():
+        parser.error(f"Point cloud input directory does not exist: {args.input_dir}")
 
-    # Configuration parameters
-    input_folder = r".\input_folde "  # Enter folder path
-    base_output_dir = ".\multi_view_outputs"  # Basic output directory
-    point_size = 1.0  # Size of the point
+    generator = BatchAxisFreeGenerator(args.input_dir, args.output_dir)
+    results = generator.process_all_files(point_size=1.0)
+    if results["success"] > 0:
+        print("The four 512×512 views per tree are ready for image segmentation.")
 
-    # Check the input folder
-    if not os.path.exists(input_folder):
-        print(f"Enter folder does not exist: {input_folder}")
-        print("Please modify the input_folder variable to the correct path.")
-        return
-
-    try:
-
-        generator = BatchAxisFreeGenerator(input_folder, base_output_dir)
-
-
-        results = generator.process_all_files(point_size=point_size)
-
-        if results["success"] > 0:
-            print(f"\n The generated images are ready for use in deep learning.!")
-            print("✓ Precise 512×512 pixel size")
-            print("✓ Only 4 horizontal perspectives")
-            print("✓ No coordinate axis interference")
-            print("✓ Pure point cloud features")
-
-    except Exception as e:
-        print(f"An unexpected error occurred.: {e}")
-        import traceback
-        traceback.print_exc()
 
 if __name__ == "__main__":
     main()
