@@ -69,7 +69,7 @@ data/
 ## Training 
 
 ```bash
-python train_partseg.py --enable_multimodal --enable_BAHG --enable_ALFE --enable_gucl
+python -u train_partseg.py
 ```
 
 ## Acknowledgment
