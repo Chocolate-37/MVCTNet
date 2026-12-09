@@ -1,5 +1,10 @@
 # MVCTNet
 
+## Update Version
+To improve point-wise feature representation, enhance boundary discrimination among crown, trunk, and interference classes, and better exploit multi-view information, we have recently updated our team-maintained implementation of MVCTNet. The updated version preserves the original dual-branch architecture and its three core modules (BAHG, ALFE, and GUCL), while introducing several refinements. 
+
+The default configuration incorporates geometry- and uncertainty-weighted GUCL, a spatial boundary-aware graph, and point-aligned fusion of four horizontal views. Additional improvements include lightweight image adapters, multiscale local features, and Lovász-Softmax supervision. Training points are resampled each epoch to increase sampling diversity, while test sampling remains fixed to ensure reproducibility.
+
 ---
 ## Environment Setup
 
