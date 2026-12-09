@@ -1,4 +1,3 @@
-"""Recover four-view pixel coordinates using the dataset's Matplotlib camera."""
 
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
