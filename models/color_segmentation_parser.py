@@ -325,14 +325,12 @@ class HybridMultiViewFeatureExtractor(nn.Module):
                 nhead=8,
                 dim_feedforward=feature_dim * 4,
                 dropout=0.1,
-                batch_first=True
             )
             self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=4)
             
             self.cross_view_attention = nn.MultiheadAttention(
                 embed_dim=feature_dim,
                 num_heads=8,
-                batch_first=True
             )
         
         if self.use_transformer:
@@ -376,7 +374,7 @@ class HybridMultiViewFeatureExtractor(nn.Module):
         
         return nn.Sequential(*layers)
     
-    def forward(self, multi_view_images):
+    def forward(self, multi_view_images, return_views=False):
         """
         Args:
             multi_view_images: [B, 4, 3, H, W] 
@@ -399,7 +397,7 @@ class HybridMultiViewFeatureExtractor(nn.Module):
             patch_features = patch_features + self.pos_embed
             
             # Self-attention
-            transformer_features = self.transformer(patch_features)  # [B*V, 16, feature_dim]
+            transformer_features = self.transformer(patch_features.transpose(0, 1)).transpose(0, 1)
             
             #  -  reshapeview
             transformer_features = transformer_features.transpose(1, 2).reshape(B*V, self.feature_dim, 4, 4)
@@ -414,9 +412,9 @@ class HybridMultiViewFeatureExtractor(nn.Module):
             view_global_features = view_global_features.reshape(B, V, self.feature_dim)
             
             #  (front-back, left-right)
-            attended_features, _ = self.cross_view_attention(
-                view_global_features, view_global_features, view_global_features
-            )  # [B, V, feature_dim]
+            view_tokens = view_global_features.transpose(0, 1)
+            attended_features, _ = self.cross_view_attention(view_tokens, view_tokens, view_tokens)
+            attended_features = attended_features.transpose(0, 1)
             
             # Step 4:  -  reshapeview
             fused_global = self.view_fusion(attended_features.reshape(B, V * self.feature_dim))  # [B, feature_dim]
@@ -435,6 +433,11 @@ class HybridMultiViewFeatureExtractor(nn.Module):
         
         # Step 5: 
         output_features = self.output_adapter(local_features)
+        if return_views:
+            if not self.use_transformer:
+                raise ValueError('Per-view projection requires the hybrid Transformer encoder')
+            view_maps = self.output_adapter(transformer_features.flatten(0, 1))
+            return output_features, fused_global, view_maps.reshape(B, V, self.feature_dim, 16, 16)
         
         return output_features, fused_global
 
