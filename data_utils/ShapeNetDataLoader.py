@@ -9,16 +9,19 @@ def pc_normalize(pc):
     centroid = np.mean(pc, axis=0)
     pc = pc - centroid
     m = np.max(np.sqrt(np.sum(pc ** 2, axis=1)))
-    pc = pc / m
-    return pc
+    return pc / m if m > 0 else pc
 
 class PartNormalDataset(Dataset):
-    def __init__(self,root = './data/RubberTree', npoints=2500, split='train', class_choice=None, normal_channel=False):
+    def __init__(self,root = './data/RubberTree', npoints=2500, split='train', class_choice=None, normal_channel=False,
+                 resample_seed=None):
         self.npoints = npoints
         self.root = root
         self.catfile = os.path.join(self.root, 'synsetoffset2category.txt')
         self.cat = {}
         self.normal_channel = normal_channel
+        self.resample_seed = resample_seed
+        if resample_seed is not None and split not in ('train', 'trainval'):
+            raise ValueError('Epoch-dependent resampling is only supported for training')
 
         with open(self.catfile, 'r') as f:
             for line in f:
@@ -80,7 +83,13 @@ class PartNormalDataset(Dataset):
         self.cache_size = 20000
 
     def __getitem__(self, index):
-        np.random.seed(2)
+        point_set, cls, seg, _ = self._sample_points(index)
+        return point_set, cls, seg
+
+    def _sample_points(self, index):
+        epoch = None
+        if isinstance(index, tuple):
+            index, epoch = index
         if index in self.cache:
             point_set, cls, seg = self.cache[index]
         else:
@@ -94,16 +103,18 @@ class PartNormalDataset(Dataset):
             else:
                 point_set = data[:, 0:6]
             seg = data[:, -1].astype(np.int32)
+            point_set[:, :3] = pc_normalize(point_set[:, :3])
             if len(self.cache) < self.cache_size:
                 self.cache[index] = (point_set, cls, seg)
-        point_set[:, 0:3] = pc_normalize(point_set[:, 0:3]) # normalise
 
-        choice = np.random.choice(len(seg), self.npoints, replace=True) 
-        point_set = point_set[choice, :]
-        seg = seg[choice]
-        return point_set, cls, seg
+        if self.resample_seed is None:
+            choice = np.random.RandomState(2).choice(len(seg), self.npoints, replace=True)
+        else:
+            if epoch is None:
+                raise ValueError('Epoch-dependent resampling requires an epoch in the sample index')
+            generator = np.random.default_rng([self.resample_seed, epoch, index])
+            choice = generator.choice(len(seg), self.npoints, replace=len(seg) < self.npoints)
+        return point_set[choice], cls, seg[choice], choice
 
     def __len__(self):
         return len(self.datapath)
-
-
