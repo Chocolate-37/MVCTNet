@@ -59,7 +59,11 @@ class MultiModalPartNormalDataset(PartNormalDataset):
                  image_root=None,
                  image_feature_dim=256,
                  cache_image_features=True,
-                 image_size=512):
+                 image_size=512,
+                 feature_extractor=None,
+                 use_projection=False,
+                 strict_images=False,
+                 resample_seed=None):
         """
         multimodal data loader
         
@@ -90,13 +94,17 @@ class MultiModalPartNormalDataset(PartNormalDataset):
                 image_root = default_image_root
         
         #  call parent __init__ (preserves original 3D-only behaviour)
-        super().__init__(root, npoints, split, class_choice, normal_channel)
+        super().__init__(root, npoints, split, class_choice, normal_channel, resample_seed)
         
         #  multimodal configuration
         self.enable_multimodal = enable_multimodal
         self.image_root = image_root
         self.image_feature_dim = image_feature_dim
         self.cache_image_features = cache_image_features
+        self.shared_extractor = feature_extractor
+        self.use_projection = use_projection
+        self.strict_images = strict_images or use_projection
+        self.projection_cache = {}
         self.image_size = image_size
         
         #  image processing components (initialised only when multimodal enabled)
@@ -139,10 +147,11 @@ class MultiModalPartNormalDataset(PartNormalDataset):
                 raise ImportError("Image feature extractor unavailable. Please check the models module.")
             
             #  2D feature extractor (Hybrid CNN + Transformer)
-            self.image_extractor = HybridMultiViewFeatureExtractor(
-                feature_dim=self.image_feature_dim,
-                use_transformer=True
-            )
+            self.image_extractor = self.shared_extractor
+            if self.image_extractor is None:
+                self.image_extractor = HybridMultiViewFeatureExtractor(
+                    feature_dim=self.image_feature_dim, use_transformer=True
+                )
             
             #  image preprocessing
             self.image_transform = transforms.Compose([
@@ -182,7 +191,9 @@ class MultiModalPartNormalDataset(PartNormalDataset):
         """
         
         #  fetch 3D point cloud first (original logic unchanged)
-        point_set, cls, seg = super().__getitem__(index)
+        point_set, cls, seg, indices = self._sample_points(index)
+        if isinstance(index, tuple):
+            index = index[0]
         
         #  multimodal disabled — return 3D data only
         if not self.enable_multimodal:
@@ -191,10 +202,22 @@ class MultiModalPartNormalDataset(PartNormalDataset):
         #  multimodal mode: load image features
         try:
             image_features = self._load_image_features(index)
+            if self.use_projection:
+                from .view_projection import project_sample
+                if index not in self.projection_cache:
+                    path = self.datapath[index][1]
+                    selection = indices if self.resample_seed is None else None
+                    self.projection_cache[index] = project_sample(path, selection)
+                grid, visible = self.projection_cache[index]
+                if self.resample_seed is not None:
+                    grid, visible = grid[:, indices], visible[:, indices]
+                image_features = dict(image_features, view_grid=grid, view_visible=visible)
             self.multimodal_stats['successful_loads'] += 1
             return point_set, cls, seg, image_features
             
         except Exception as e:
+            if self.strict_images:
+                raise RuntimeError(f'Could not load multimodal sample {self.datapath[index][1]}') from e
             #  log failure but do not interrupt training
             self.multimodal_stats['failed_loads'] += 1
             print(f"WARNING: sample {index} image loading failed: {e}")
@@ -221,7 +244,10 @@ class MultiModalPartNormalDataset(PartNormalDataset):
         
         #  extract 2D features
         with torch.no_grad():
-            local_features, global_features = self.image_extractor(multi_view_images.unsqueeze(0))
+            features = self.image_extractor(multi_view_images.unsqueeze(0), return_views=True) if self.use_projection else (
+                self.image_extractor(multi_view_images.unsqueeze(0))
+            )
+            local_features, global_features = features[:2]
             # local_features: [1, 256, 16, 16]
             # global_features: [1, 256]
         
@@ -231,6 +257,8 @@ class MultiModalPartNormalDataset(PartNormalDataset):
             'global': global_features.squeeze(0), # [256]
             'sample_id': base_name
         }
+        if self.use_projection:
+            image_features['view_local'] = features[2].squeeze(0)
         
         #  cache
         if self.cache_image_features:
