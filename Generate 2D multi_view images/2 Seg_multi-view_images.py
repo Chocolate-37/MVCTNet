@@ -1,3 +1,4 @@
+import argparse
 import cv2
 import numpy as np
 from skimage import morphology, measure, filters
@@ -1152,13 +1153,19 @@ class EnhancedTrunkSegmentation:
 # -------------------------------------------------------------------------
 
 def main():
-    """Main function: segment all images across multiple sub-folders."""
-    # Configure input / output root paths
-    root_input_folder  = r".\input_folde"
-    root_output_folder = r".\output_folder"
+    data = Path(__file__).resolve().parents[1] / "data"
+    parser = argparse.ArgumentParser(description="Segment the four-view images of each tree.")
+    parser.add_argument("--input_dir", type=Path, default=data / "multi_view_outputs",
+                        help="Directory containing the generated image folders")
+    parser.add_argument("--output_dir", type=Path, default=data / "multi_view_predict_outputs_images",
+                        help="Directory for the segmented image folders")
+    args = parser.parse_args()
+    if not args.input_dir.is_dir():
+        parser.error(f"Image input directory does not exist: {args.input_dir}")
 
     segmenter = EnhancedTrunkSegmentation()
-    segmenter.process_multiple_folders(root_input_folder, root_output_folder)
+    segmenter.process_multiple_folders(args.input_dir, args.output_dir)
+
 
 if __name__ == "__main__":
     main()
